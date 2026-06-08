@@ -1,12 +1,14 @@
-// Taiwan 個人綜合所得稅 試算引擎 (113 年度 / 2024 稅率)
+// Taiwan 個人綜合所得稅 試算引擎 (114 年度 / 2025 年發生、115年5月申報)
 //
 // 規則參考：財政部 https://www.dot.gov.tw/
-// 重要：2025、2026 年的免稅額/扣除額/級距會略微調整，使用時請更新 CONSTANTS。
+// 114 年度數字：因 CPI 上漲未達 3% 門檻，財政部公告維持與 113 年度相同。
 
-export const TAX_CONSTANTS_2024 = {
-  // 免稅額
-  personalExemption: 92_000,
-  personalExemption70plus: 138_000,
+export const TAX_CONSTANTS_114 = {
+  yearLabel: '114 年度（2025 年發生、115/05 申報）',
+
+  // 免稅額 (114 年度官方公告)
+  personalExemption: 97_000,
+  personalExemption70plus: 145_500,
 
   // 標準扣除額
   standardDeductionSingle: 131_000,
@@ -14,19 +16,20 @@ export const TAX_CONSTANTS_2024 = {
 
   // 特別扣除額
   salaryDeductionMax: 218_000,
-  savingsInvestmentDeductionMax: 270_000, // 利息 + 部分股利
+  savingsInvestmentDeductionMax: 270_000,
   disabilityDeduction: 218_000,
   tuitionDeduction: 25_000,
   preschoolDeductionFirst: 150_000,
   preschoolDeductionExtra: 225_000,
-  longTermCareDeduction: 120_000,
+  longTermCareDeduction: 180_000,
 
   // 列舉扣除額上限
-  insurancePremiumPerPerson: 24_000,
-  mortgageInterestMax: 300_000, // 扣除 27 萬儲蓄投資後上限 30 萬
+  insurancePremiumPerPerson: 24_000, // 人身保險費上限/每人/年（不含健保）
+  // 全民健保費：無上限、可全額列舉
+  mortgageInterestMax: 300_000,
   rentPaymentMax: 180_000,
 
-  // 稅率級距 [上限金額, 稅率, 累進差額]
+  // 稅率級距 (114 年度同 113)
   brackets: [
     { upper: 590_000, rate: 0.05, deduction: 0 },
     { upper: 1_330_000, rate: 0.12, deduction: 41_300 },
@@ -35,62 +38,165 @@ export const TAX_CONSTANTS_2024 = {
     { upper: Infinity, rate: 0.40, deduction: 911_600 },
   ],
 
-  // 股利分離課稅率
   dividendSeparateRate: 0.28,
-  // 股利合併課稅可抵減比率 & 上限
   dividendCombinedCreditRate: 0.085,
   dividendCombinedCreditCap: 80_000,
 
-  // 勞工自提退休金免稅上限比率
   voluntaryPensionMaxRate: 0.06,
+
+  // 健保費 — 113-114 一般受僱者自付率約 1.551%
+  // = 5.17% × 30%(勞工負擔比例)；簡化為單一級距 × 月薪
+  nhiEmployeeRate: 0.01551,
+
+  // 借券收入 — 屬租賃所得、可扣手續費等必要費用
+  sblWithholdingThreshold: 20_010, // 單筆超過此金額、券商代扣 10%
+  sblWithholdingRate: 0.10,
+  sblDefaultExpenseRate: 0.30, // 實務上常用「30% 必要費用」推算
+
+  // 二代健保補充保費 (股利)
+  supplementaryNhiRate: 0.0211, // 2.11%
+  supplementaryNhiThreshold: 20_000, // 單次股利 >= 此金額才代扣
 } as const;
+
+// Keep old name for backwards-compat (just an alias).
+export const TAX_CONSTANTS_2024 = TAX_CONSTANTS_114;
+
+export interface CustomLine {
+  label: string;
+  amount: number;
+}
+
+// 股息 line：用 元/股 × 張數 自動算金額（1 張 = 1000 股）
+export interface DividendLine {
+  label: string;
+  perShare: number; // 每股配息（元）
+  lots: number; // 持股張數
+}
+
+export function computeDividendAmount(line: DividendLine): number {
+  return Math.round((line.perShare || 0) * (line.lots || 0) * 1000);
+}
+
+// 借券 line：填毛收入，自動算 20% 券商手續費 + 10% 預扣（≥ 20,000）
+export interface SblLine {
+  label: string;
+  grossAmount: number; // 借券毛收入（券商寄發扣繳憑單金額）
+}
+
+export function computeSblExpense(line: SblLine): number {
+  // 券商抽 20% 手續費
+  return Math.round((line.grossAmount || 0) * 0.20);
+}
+export function computeSblWithholding(line: SblLine): number {
+  // 給付 ≥ 20,000 → 券商代扣 10% 所得稅 (以毛額計算)
+  const gross = line.grossAmount || 0;
+  return gross >= 20_000 ? Math.round(gross * 0.10) : 0;
+}
+export function computeSblNet(line: SblLine): number {
+  return (line.grossAmount || 0) - computeSblExpense(line);
+}
 
 export interface TaxInput {
   taxYear: number;
 
   // 個人狀態
   isMarried: boolean;
-  dependentsCount: number; // 受扶養親屬人數
+  dependentsCount: number; // 一般受扶養親屬（70 歲以下、含子女）
+  dependentsOver70: number; // 70+ 受扶養直系尊親屬
+  selfOver70: boolean; // 本人是否 70 歲以上
 
   // 所得 — 薪資類
-  baseSalaryMonthly: number; // 月底薪
-  bonuses: number; // 預計獎金（年度）
-  performanceBonus: number; // 績效或分紅（年度）
-  festivalBonus: number; // 三節獎金（年度）
-  voluntaryPensionRate: number; // 自提 % (0-6)
+  baseSalaryMonthly: number;
+  // legacy 單筆 (保留向下相容)
+  bonuses: number;
+  performanceBonus: number;
+  // 多筆輸入（年度分紅、績效獎金分多包發）
+  dividendBonusLines: CustomLine[]; // 分紅（年度），公司分好幾包發
+  performanceBonusLines: CustomLine[]; // 績效獎金，公司分好幾包發
+  // 三節分開：春節 1 月、端午 0.5 月、中秋 0.5 月（auto 模式用月底薪倍數帶入）
+  festivalBonus: number; // legacy 三節合計（保留向下相容、auto=false 才看得到）
+  springBonus: number; // 春節獎金
+  dragonBoatBonus: number; // 端午獎金
+  midAutumnBonus: number; // 中秋獎金
+  festivalBonusAuto: boolean; // true = 自動：春節 1 月 + 端午 0.5 月 + 中秋 0.5 月
+  stockSubsidyMonthly: number; // 公司每月認股補助 (員工購股、雇主補貼那部分)
+  voluntaryPensionRate: number;
 
   // 所得 — 投資/利息
-  dividendIncome: number; // 股息（全年合計）
-  interestIncome: number; // 利息收入
+  dividendIncome: number; // legacy 單筆股息合計
+  dividendIncomeLines: DividendLine[]; // 多檔股票股息（每檔一筆，元/股 × 張數）
+  interestIncome: number;
+
+  // 所得 — 借券（租賃所得）
+  sblIncome: number; // legacy 單筆借券合計
+  sblIncomeLines: SblLine[]; // 多檔股票借券（每檔一筆，自動算 20% 費用 + 10% 預扣）
+  sblExpenses: number; // 必要費用 (手續費等)；空白會用 30% 自動估
+  sblExpensesAuto: boolean; // true = 用 30% 自動算
+
+  // 預扣所得稅（borrower/券商代扣等）
+  withholdingTax: number;
 
   // 房貸
-  mortgageInterestPaid: number; // 房貸利息支出（自用住宅）
+  mortgageInterestPaid: number;
 
   // 列舉扣除（不含捐贈）
-  insurancePremiums: number; // 人身保險費
-  medicalExpenses: number; // 醫療費
-  rentPayment: number; // 房屋租金支出
-  disasterLoss: number; // 災害損失
+  insurancePremiums: number; // 人身保險費（含勞保但不含健保）
+  nhiPremium: number; // 全民健保費年額（legacy 直接填）
+  nhiPremiumMonthly: number; // 每月健保費（× 12 自動年化、看投保級距）
+  nhiPremiumAuto: boolean; // true = 用月薪 × 1.551% × 12 自動估 (粗估)
+  medicalExpenses: number;
+  rentPayment: number;
+  disasterLoss: number;
+
+  // 自訂列舉扣除（其他項目）
+  customDeductions: CustomLine[];
+  // 自訂其他所得（非薪資、非股利）
+  customIncomes: CustomLine[];
 
   // 特別扣除
   hasDisability: boolean;
-  studentsCount: number; // 大專以上在學子女
-  preschoolersCount: number; // 5 歲以下幼兒
-  longTermCareCount: number; // 長照人數
+  studentsCount: number;
+  preschoolersCount: number;
+  longTermCareCount: number;
 
   // 選項
-  useItemizedDeduction: boolean; // true = 列舉、false = 標準
-  dividendTaxMethod: 'combined' | 'separate' | 'auto'; // auto = 取較低
+  useItemizedDeduction: boolean;
+  dividendTaxMethod: 'combined' | 'separate' | 'auto';
 }
 
 export interface TaxBreakdown {
-  // 薪資計算
+  // 薪資
   grossSalary: number;
+  baseSalaryAnnual: number;
+  stockSubsidyAnnual: number;
+  bonusesTotal: number; // 分紅合計（legacy + lines）
+  performanceBonusTotal: number; // 績效合計（legacy + lines）
+  festivalBonusComputed: number; // 三節獎金合計（春+端+中）
+  springBonusComputed: number;
+  dragonBoatBonusComputed: number;
+  midAutumnBonusComputed: number;
   voluntaryPensionDeduction: number;
   taxableSalary: number;
   salarySpecialDeduction: number;
 
-  // 利息/儲蓄
+  // 健保(自動)
+  nhiPremiumComputed: number;
+
+  // 借券
+  sblIncomeTotal: number; // 借券收入合計（毛）
+  sblNetIncome: number; // 借券收入 - 必要費用
+  sblExpensesComputed: number;
+  sblWithholdingComputed: number; // 借券自動預扣 10%（單筆 ≥ 20,000）
+
+  // 股息
+  dividendIncomeTotal: number;
+  // 二代健保補充保費（股利代扣 2.11%，自動加入健保費列舉扣除）
+  supplementaryNhiOnDividend: number;
+
+  // 其他所得加總
+  otherIncomesTotal: number;
+
+  // 利息
   savingsInvestmentDeduction: number;
 
   // 扣除額
@@ -99,28 +205,31 @@ export interface TaxBreakdown {
   itemizedDeductionTotal: number;
   effectiveDeduction: number;
   deductionMethod: '標準扣除' | '列舉扣除';
+  itemizedBreakdown: { label: string; amount: number }[];
 
   specialDeductionsTotal: number;
   specialDeductionsBreakdown: { label: string; amount: number }[];
 
   // 課稅所得
-  netTaxableIncomeCombined: number; // 含股利
-  netTaxableIncomeSeparate: number; // 不含股利（股利分離）
+  netTaxableIncomeCombined: number;
+  netTaxableIncomeSeparate: number;
 
   // 稅額
   combinedTaxBeforeCredit: number;
   dividendCredit: number;
-  combinedTaxAfterCredit: number; // 股利合併方案
-  separateTax: number; // 股利分離方案
-  finalTax: number;
+  combinedTaxAfterCredit: number;
+  separateTax: number;
+  taxBeforeWithholding: number; // 採用方案後、扣預扣稅前
+  withholdingApplied: number;
+  finalTax: number; // 補繳(正) 或 退稅(負)
   chosenMethod: '合併' | '分離';
 
-  // 有效稅率
+  // 比例
   totalIncome: number;
   effectiveTaxRate: number;
 }
 
-function computeProgressiveTax(taxable: number, brackets: typeof TAX_CONSTANTS_2024.brackets): number {
+function computeProgressiveTax(taxable: number, brackets: typeof TAX_CONSTANTS_114.brackets): number {
   if (taxable <= 0) return 0;
   for (const b of brackets) {
     if (taxable <= b.upper) {
@@ -131,64 +240,150 @@ function computeProgressiveTax(taxable: number, brackets: typeof TAX_CONSTANTS_2
 }
 
 export function calculateTax(input: TaxInput): TaxBreakdown {
-  const C = TAX_CONSTANTS_2024;
+  const C = TAX_CONSTANTS_114;
 
-  // 1. 薪資毛額
+  // 1. 薪資毛額（含公司每月認股補助；三節分春節/端午/中秋；分紅/績效多筆彙總）
+  const baseSalaryAnnual = input.baseSalaryMonthly * 12;
+  const stockSubsidyAnnual = input.stockSubsidyMonthly * 12;
+  const bonusLinesTotal = (input.dividendBonusLines || []).reduce((s, x) => s + (x.amount || 0), 0);
+  const bonusesTotal = input.bonuses + bonusLinesTotal;
+  const perfLinesTotal = (input.performanceBonusLines || []).reduce((s, x) => s + (x.amount || 0), 0);
+  const performanceBonusTotal = input.performanceBonus + perfLinesTotal;
+  const springBonusComputed = input.festivalBonusAuto
+    ? input.baseSalaryMonthly * 1
+    : input.springBonus;
+  const dragonBoatBonusComputed = input.festivalBonusAuto
+    ? Math.round(input.baseSalaryMonthly * 0.5)
+    : input.dragonBoatBonus;
+  const midAutumnBonusComputed = input.festivalBonusAuto
+    ? Math.round(input.baseSalaryMonthly * 0.5)
+    : input.midAutumnBonus;
+  const festivalBonusComputed =
+    springBonusComputed + dragonBoatBonusComputed + midAutumnBonusComputed;
   const grossSalary =
-    input.baseSalaryMonthly * 12 +
-    input.bonuses +
-    input.performanceBonus +
-    input.festivalBonus;
+    baseSalaryAnnual +
+    bonusesTotal +
+    performanceBonusTotal +
+    festivalBonusComputed +
+    stockSubsidyAnnual;
 
-  // 2. 自提退休金（從課稅薪資中扣除，最高 6%）
-  const rate = Math.max(0, Math.min(input.voluntaryPensionRate, C.voluntaryPensionMaxRate * 100)) / 100;
-  const voluntaryPensionDeduction = Math.round(input.baseSalaryMonthly * 12 * rate);
+  // 2. 自提退休金（基於底薪計算，認股補助不在自提基礎內）
+  const pensionRate = Math.max(0, Math.min(input.voluntaryPensionRate, C.voluntaryPensionMaxRate * 100)) / 100;
+  const voluntaryPensionDeduction = Math.round(baseSalaryAnnual * pensionRate);
 
-  // 3. 應稅薪資 = 毛額 - 自提
+  // 3. 應稅薪資
   const taxableSalary = Math.max(0, grossSalary - voluntaryPensionDeduction);
 
-  // 4. 薪資特別扣除額（取實際與上限的較小值）
+  // 4. 薪資特別扣除額
   const salarySpecialDeduction = Math.min(taxableSalary, C.salaryDeductionMax);
 
-  // 5. 儲蓄投資特別扣除（利息部分，27 萬上限；股利若選合併，理論也適用，但實務多獨立計算）
+  // 5. 健保費 (優先順序: 自動估 月薪×1.551%×12 > 月健保費×12 > 直接填年額)
+  //    + 自動加上股利代扣的二代健保補充保費 (見下方第 6c 步計算)
+  const nhiPremiumBase = input.nhiPremiumAuto
+    ? Math.round(input.baseSalaryMonthly * 12 * C.nhiEmployeeRate)
+    : input.nhiPremiumMonthly > 0
+      ? input.nhiPremiumMonthly * 12
+      : input.nhiPremium;
+
+  // 6. 借券所得 (legacy + 多筆，每筆自動算 20% 券商手續費 + 10% 預扣（≥ 20,000）)
+  const sblLinesGross = (input.sblIncomeLines || []).reduce((s, x) => s + (x.grossAmount || 0), 0);
+  const sblLinesExpense = (input.sblIncomeLines || []).reduce((s, x) => s + computeSblExpense(x), 0);
+  const sblLinesWithholding = (input.sblIncomeLines || []).reduce((s, x) => s + computeSblWithholding(x), 0);
+  const sblIncomeTotal = input.sblIncome + sblLinesGross;
+  // 多筆優先用每筆 20% 自動算；舊單筆走原來的 auto/manual 邏輯
+  const sblLegacyExpense = input.sblExpensesAuto
+    ? Math.round(input.sblIncome * C.sblDefaultExpenseRate)
+    : input.sblExpenses;
+  const sblExpensesComputed = sblLinesExpense + sblLegacyExpense;
+  const sblNetIncome = Math.max(0, sblIncomeTotal - sblExpensesComputed);
+  // 自動預扣 (legacy 單筆超過門檻也自動算 10%)
+  const sblLegacyWithholding = input.sblIncome >= C.sblWithholdingThreshold
+    ? Math.round(input.sblIncome * C.sblWithholdingRate)
+    : 0;
+  const sblWithholdingComputed = sblLinesWithholding + sblLegacyWithholding;
+
+  // 6b. 股息合計（legacy + 多筆，多筆是 元/股 × 張數 × 1000）
+  const divLinesTotal = (input.dividendIncomeLines || []).reduce((s, x) => s + computeDividendAmount(x), 0);
+  const dividendIncomeTotal = input.dividendIncome + divLinesTotal;
+
+  // 6c. 自動算二代健保補充保費 (每筆股利 ≥ 20,000 × 2.11%)
+  const supplementaryNhiFromLines = (input.dividendIncomeLines || []).reduce((s, x) => {
+    const amt = computeDividendAmount(x);
+    return amt >= C.supplementaryNhiThreshold ? s + Math.round(amt * C.supplementaryNhiRate) : s;
+  }, 0);
+  const supplementaryNhiFromLegacy = input.dividendIncome >= C.supplementaryNhiThreshold
+    ? Math.round(input.dividendIncome * C.supplementaryNhiRate)
+    : 0;
+  const supplementaryNhiOnDividend = supplementaryNhiFromLines + supplementaryNhiFromLegacy;
+
+  // 6d. NHI 列舉扣除總額 = 一般健保 + 股利二代健保
+  const nhiPremiumComputed = nhiPremiumBase + supplementaryNhiOnDividend;
+
+  // 7. 自訂其他所得
+  const otherIncomesTotal = input.customIncomes.reduce((s, x) => s + (x.amount || 0), 0);
+
+  // 8. 儲蓄投資特別扣除 (利息)
   const savingsInvestmentDeduction = Math.min(input.interestIncome, C.savingsInvestmentDeductionMax);
 
-  // 6. 免稅額
-  const peopleCount = 1 + (input.isMarried ? 1 : 0) + input.dependentsCount;
-  const exemptionTotal = peopleCount * C.personalExemption;
+  // 9. 免稅額
+  const generalDependents = input.dependentsCount;
+  const over70Dependents = input.dependentsOver70;
+  const selfExemption = input.selfOver70 ? C.personalExemption70plus : C.personalExemption;
+  const spouseExemption = input.isMarried ? C.personalExemption : 0;
+  const exemptionTotal =
+    selfExemption +
+    spouseExemption +
+    generalDependents * C.personalExemption +
+    over70Dependents * C.personalExemption70plus;
 
-  // 7. 標準扣除額
+  // 10. 標準扣除額
   const standardDeduction = input.isMarried ? C.standardDeductionMarried : C.standardDeductionSingle;
 
-  // 8. 列舉扣除額（不含捐贈）
+  // 11. 列舉扣除額
   const insuranceCap = (1 + (input.isMarried ? 1 : 0)) * C.insurancePremiumPerPerson;
   const itemized = {
     insurance: Math.min(input.insurancePremiums, insuranceCap),
+    nhi: nhiPremiumComputed, // 全民健保費無上限
     medical: input.medicalExpenses,
     disaster: input.disasterLoss,
-    // 房貸利息與儲蓄投資扣除互斥：扣除 27 萬儲蓄投資後上限 30 萬
     mortgage: Math.min(
       input.mortgageInterestPaid,
       Math.max(0, C.mortgageInterestMax - savingsInvestmentDeduction)
     ),
-    // 租金與房貸利息擇一（這裡簡化為：兩者擇高）
     rent: Math.min(input.rentPayment, C.rentPaymentMax),
   };
-  // 房貸利息與租金擇一申報
   const housingDeduction = Math.max(itemized.mortgage, itemized.rent);
-  const itemizedDeductionTotal =
-    itemized.insurance + itemized.medical + itemized.disaster + housingDeduction;
+  const customDeductionsTotal = input.customDeductions.reduce((s, x) => s + (x.amount || 0), 0);
 
-  // 9. 比較標準 vs 列舉
+  const itemizedBreakdown: { label: string; amount: number }[] = [];
+  if (itemized.insurance > 0) itemizedBreakdown.push({ label: `人身保險費 (上限 ${insuranceCap.toLocaleString()})`, amount: itemized.insurance });
+  if (itemized.nhi > 0) itemizedBreakdown.push({
+    label: `全民健保費 (無上限${supplementaryNhiOnDividend > 0 ? `, 含股利二代健保 ${supplementaryNhiOnDividend.toLocaleString()}` : ''})`,
+    amount: itemized.nhi,
+  });
+  if (itemized.medical > 0) itemizedBreakdown.push({ label: '醫療費', amount: itemized.medical });
+  if (housingDeduction > 0) itemizedBreakdown.push({
+    label: itemized.mortgage >= itemized.rent ? '房貸利息' : '房屋租金',
+    amount: housingDeduction,
+  });
+  if (itemized.disaster > 0) itemizedBreakdown.push({ label: '災害損失', amount: itemized.disaster });
+  for (const c of input.customDeductions) {
+    if (c.amount > 0 && c.label) itemizedBreakdown.push({ label: c.label, amount: c.amount });
+  }
+
+  const itemizedDeductionTotal =
+    itemized.insurance + itemized.nhi + itemized.medical + itemized.disaster + housingDeduction + customDeductionsTotal;
+
+  // 12. 比較標準 vs 列舉
   const effectiveDeduction = input.useItemizedDeduction
-    ? Math.max(itemizedDeductionTotal, standardDeduction) // 列舉模式：取列舉與標準較高者（避免列舉低於標準時誤用）
+    ? Math.max(itemizedDeductionTotal, standardDeduction)
     : standardDeduction;
   const deductionMethod: '標準扣除' | '列舉扣除' =
     input.useItemizedDeduction && itemizedDeductionTotal >= standardDeduction
       ? '列舉扣除'
       : '標準扣除';
 
-  // 10. 其他特別扣除額
+  // 13. 其他特別扣除
   const specialDeductionsBreakdown: { label: string; amount: number }[] = [
     { label: '薪資特別扣除額', amount: salarySpecialDeduction },
     { label: '儲蓄投資特別扣除額', amount: savingsInvestmentDeduction },
@@ -218,66 +413,93 @@ export function calculateTax(input: TaxInput): TaxBreakdown {
   }
   const specialDeductionsTotal = specialDeductionsBreakdown.reduce((s, x) => s + x.amount, 0);
 
-  // 11. 計算 — 股利合併計稅 (含股利於綜合所得)
+  // 14. 合併方案
+  const baseTaxableIncome =
+    taxableSalary + input.interestIncome + sblNetIncome + otherIncomesTotal;
   const netCombined = Math.max(
     0,
-    taxableSalary +
-      input.dividendIncome +
-      input.interestIncome -
+    baseTaxableIncome +
+      input.dividendIncome -
       exemptionTotal -
       effectiveDeduction -
       specialDeductionsTotal
   );
   const combinedTaxBeforeCredit = computeProgressiveTax(netCombined, C.brackets as unknown as typeof C.brackets);
   const dividendCredit = Math.min(input.dividendIncome * C.dividendCombinedCreditRate, C.dividendCombinedCreditCap);
-  const combinedTaxAfterCredit = Math.max(0, combinedTaxBeforeCredit - Math.round(dividendCredit));
+  // 8.5% 股利可扣抵 上限 8 萬、超過應納稅額部分可退稅 (所得稅法 §15 IV)
+  const combinedTaxAfterCredit = combinedTaxBeforeCredit - Math.round(dividendCredit);
 
-  // 12. 計算 — 股利分離 28% 課稅
+  // 15. 分離方案
   const netSeparate = Math.max(
     0,
-    taxableSalary +
-      input.interestIncome -
+    baseTaxableIncome -
       exemptionTotal -
       effectiveDeduction -
       specialDeductionsTotal
   );
   const baseTaxSeparate = computeProgressiveTax(netSeparate, C.brackets as unknown as typeof C.brackets);
-  const dividendSeparateTax = Math.round(input.dividendIncome * C.dividendSeparateRate);
+  const dividendSeparateTax = Math.round(dividendIncomeTotal * C.dividendSeparateRate);
   const separateTax = baseTaxSeparate + dividendSeparateTax;
 
-  // 13. 決定方案
-  let finalTax: number;
+  // 16. 決定方案
+  let taxBeforeWithholding: number;
   let chosenMethod: '合併' | '分離';
   if (input.dividendTaxMethod === 'auto') {
     if (combinedTaxAfterCredit <= separateTax) {
-      finalTax = combinedTaxAfterCredit;
+      taxBeforeWithholding = combinedTaxAfterCredit;
       chosenMethod = '合併';
     } else {
-      finalTax = separateTax;
+      taxBeforeWithholding = separateTax;
       chosenMethod = '分離';
     }
   } else if (input.dividendTaxMethod === 'combined') {
-    finalTax = combinedTaxAfterCredit;
+    taxBeforeWithholding = combinedTaxAfterCredit;
     chosenMethod = '合併';
   } else {
-    finalTax = separateTax;
+    taxBeforeWithholding = separateTax;
     chosenMethod = '分離';
   }
 
-  const totalIncome = grossSalary + input.dividendIncome + input.interestIncome;
-  const effectiveTaxRate = totalIncome > 0 ? finalTax / totalIncome : 0;
+  // 17. 扣除預扣稅 (用戶手填 + 借券自動算)
+  const withholdingApplied = input.withholdingTax + sblWithholdingComputed;
+  const finalTax = taxBeforeWithholding - withholdingApplied; // 可能為負 = 退稅
+
+  const totalIncome =
+    grossSalary +
+    dividendIncomeTotal +
+    input.interestIncome +
+    sblNetIncome +
+    otherIncomesTotal;
+  const effectiveTaxRate = totalIncome > 0 ? Math.max(0, taxBeforeWithholding) / totalIncome : 0;
 
   return {
     grossSalary,
+    baseSalaryAnnual,
+    stockSubsidyAnnual,
+    bonusesTotal,
+    performanceBonusTotal,
+    festivalBonusComputed,
+    springBonusComputed,
+    dragonBoatBonusComputed,
+    midAutumnBonusComputed,
     voluntaryPensionDeduction,
     taxableSalary,
     salarySpecialDeduction,
+    nhiPremiumComputed,
+    sblIncomeTotal,
+    sblNetIncome,
+    sblExpensesComputed,
+    sblWithholdingComputed,
+    dividendIncomeTotal,
+    supplementaryNhiOnDividend,
+    otherIncomesTotal,
     savingsInvestmentDeduction,
     exemptionTotal,
     standardDeduction,
     itemizedDeductionTotal,
     effectiveDeduction,
     deductionMethod,
+    itemizedBreakdown,
     specialDeductionsTotal,
     specialDeductionsBreakdown,
     netTaxableIncomeCombined: netCombined,
@@ -286,6 +508,8 @@ export function calculateTax(input: TaxInput): TaxBreakdown {
     dividendCredit: Math.round(dividendCredit),
     combinedTaxAfterCredit,
     separateTax,
+    taxBeforeWithholding,
+    withholdingApplied,
     finalTax,
     chosenMethod,
     totalIncome,
@@ -293,23 +517,43 @@ export function calculateTax(input: TaxInput): TaxBreakdown {
   };
 }
 
-export function defaultInput(year = new Date().getFullYear() - 1): TaxInput {
+export function defaultInput(year = 114): TaxInput {
   return {
     taxYear: year,
     isMarried: false,
     dependentsCount: 0,
+    dependentsOver70: 0,
+    selfOver70: false,
     baseSalaryMonthly: 0,
     bonuses: 0,
     performanceBonus: 0,
+    dividendBonusLines: [],
+    performanceBonusLines: [],
     festivalBonus: 0,
+    springBonus: 0,
+    dragonBoatBonus: 0,
+    midAutumnBonus: 0,
+    festivalBonusAuto: true,
+    stockSubsidyMonthly: 0,
     voluntaryPensionRate: 0,
     dividendIncome: 0,
+    dividendIncomeLines: [],
     interestIncome: 0,
+    sblIncome: 0,
+    sblIncomeLines: [],
+    sblExpenses: 0,
+    sblExpensesAuto: false,
+    withholdingTax: 0,
     mortgageInterestPaid: 0,
     insurancePremiums: 0,
+    nhiPremium: 0,
+    nhiPremiumMonthly: 0,
+    nhiPremiumAuto: false,
     medicalExpenses: 0,
     rentPayment: 0,
     disasterLoss: 0,
+    customDeductions: [],
+    customIncomes: [],
     hasDisability: false,
     studentsCount: 0,
     preschoolersCount: 0,
